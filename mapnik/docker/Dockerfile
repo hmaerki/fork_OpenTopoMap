@@ -1,10 +1,10 @@
-# Use Ubuntu 18.04 as specified in the guide
-FROM ubuntu:18.04
+# Use Ubuntu 24.04
+FROM ubuntu:24.04
 
 # Avoid prompts during package installation
 ENV DEBIAN_FRONTEND=noninteractive
 
-# 1. Update and install basic dependencies
+### Update and install basic dependencies
 RUN apt-get update && apt-get upgrade -y && \
     apt-get install -y \
     vim git screen htop wget unzip \
@@ -12,52 +12,50 @@ RUN apt-get update && apt-get upgrade -y && \
     # Apache & Tools
     apache2 apache2-dev \
     # Postgres & PostGIS
-    postgresql-10 postgresql-10-postgis-2.4 \
+    postgresql-16 postgresql-16-postgis-3 \
     # Mapnik & Rendering
-    libmapnik3.0 libmapnik-dev mapnik-utils python-mapnik unifont \
+    libmapnik3.1t64 libmapnik-dev mapnik-utils python3-mapnik unifont \
     # Build dependencies for Tirex, mod_tile, and osm2pgsql
     devscripts debhelper libjson-perl libipc-sharelite-perl libgd-gd2-perl \
-    autoconf cmake libbz2-dev libgeos-dev libpq-dev libproj-dev lua5.3 liblua5.3-dev \
+    autoconf cmake libbz2-dev libgeos-dev libpq-dev libproj-dev lua5.4 liblua5.4-dev \
+    libiniparser-dev libcurl4-openssl-dev libmemcached-dev \
+    libexpat1-dev nlohmann-json3-dev libboost-dev libboost-filesystem-dev libfmt-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # Set locale
 RUN locale-gen en_US.UTF-8
-ENV LANG en_US.UTF-8
-ENV LANGUAGE en_US:en
-ENV LC_ALL en_US.UTF-8
+ENV LANG=en_US.UTF-8
+ENV LANGUAGE=en_US:en
+ENV LC_ALL=en_US.UTF-8
 
-# 2. Download OpenTopoMap repository
+### Download OpenTopoMap repository
 WORKDIR /root
 RUN git clone https://github.com/der-stefan/OpenTopoMap.git
 
-# 3. Download Water Polygons (This may take time, urls updated if needed)
+### Download Water Polygons (This may take time, urls updated if needed)
 WORKDIR /root/OpenTopoMap/mapnik/data
-RUN wget http://data.openstreetmapdata.com/water-polygons-generalized-3857.zip || true && \
-    wget http://data.openstreetmapdata.com/water-polygons-split-3857.zip || true
+RUN wget https://osmdata.openstreetmap.de/download/water-polygons-generalized-4326.zip || true && \
+    wget https://osmdata.openstreetmap.de/download/water-polygons-split-4326.zip || true
 # Note: If these links fail, they may need to be sourced from https://osmdata.openstreetmap.de/
 
-# 4. Build and install Tirex from source
+### Build and install Tirex from source
 WORKDIR /usr/src
 RUN git clone https://github.com/geofabrik/tirex.git && \
     cd tirex && \
-    make deb && \
-    dpkg -i ../tirex-core_*.deb || apt-get install -f -y && \
-    dpkg -i ../tirex-backend-mapnik_*.deb || apt-get install -f -y
+    make && \
+    make install
 
-# 5. Build and install mod_tile from source
+### Build and install mod_tile from source (uses CMake now)
 WORKDIR /usr/src
 RUN git clone https://github.com/openstreetmap/mod_tile.git && \
     cd mod_tile && \
-    echo '/etc/renderd.conf' > debian/renderd.conffiles && \
-    # debuild -i -b -us -uc (Simulated via standard build to avoid debuild complexities in Docker)
-    ./autogen.sh && \
-    ./configure && \
-    make && \
+    mkdir build && cd build && \
+    cmake .. && \
+    make -j$(nproc) && \
     make install && \
-    make install-mod_tile && \
     ldconfig
 
-# 6. Build and install osm2pgsql from source
+### Build and install osm2pgsql from source
 WORKDIR /usr/src
 RUN git clone https://github.com/openstreetmap/osm2pgsql.git && \
     cd osm2pgsql && \
@@ -66,17 +64,29 @@ RUN git clone https://github.com/openstreetmap/osm2pgsql.git && \
     make -j$(nproc) && \
     make install
 
-# 7. Configure Services
+### Configure Services
 # Setup Apache mod_tile
-RUN a2enmod tile && a2enmod headers && a2enmod mpm_prefork
+RUN a2enmod tile && a2enmod headers && a2dismod mpm_event && a2enmod mpm_prefork
 
-# Configure Tirex directories
-RUN mkdir -p /var/lib/tirex/tiles && \
-    chown tirex:tirex /var/lib/tirex/tiles && \
+# Configure Tirex directories and renderer
+RUN id tirex 2>/dev/null || useradd -r -s /usr/sbin/nologin tirex && \
+    mkdir -p /var/lib/tirex/tiles /run/tirex /var/log/tirex && \
+    chown tirex:tirex /var/lib/tirex/tiles /run/tirex /var/log/tirex && \
     rm -rf /var/lib/mod_tile && \
     ln -s /var/lib/tirex/tiles /var/lib/mod_tile
 
-# 8. PostgreSQL Setup (Container persistence usually handled via volumes)
+# Install OpenTopoMap tirex configuration
+RUN cp /root/OpenTopoMap/mapnik/conf/tirex.conf /etc/tirex/tirex.conf && \
+    cp /root/OpenTopoMap/mapnik/conf/renderer/mapnik.conf /etc/tirex/renderer/mapnik.conf && \
+    mkdir -p /etc/tirex/renderer/mapnik && \
+    cp /root/OpenTopoMap/mapnik/conf/renderer/mapnik/opentopomap.conf /etc/tirex/renderer/mapnik/opentopomap.conf && \
+    # Fix paths in configs for this container
+    sed -i 's|/home/osmfreund/OpenTopoMap|/root/OpenTopoMap|g' /etc/tirex/renderer/mapnik/opentopomap.conf && \
+    sed -i 's|/usr/lib/tirex/backends/mapnik|/usr/libexec/tirex-backend-mapnik|g' /etc/tirex/renderer/mapnik.conf && \
+    sed -i 's|plugindir=/usr/lib/mapnik/3.0/input|plugindir=/usr/lib/mapnik/3.1/input|g' /etc/tirex/renderer/mapnik.conf && \
+    mkdir -p /var/lib/tirex/tiles/opentopomap
+
+### PostgreSQL Setup (Container persistence usually handled via volumes)
 # We modify the config to allow local connections for the 'osmuser' and 'tirex'
 USER postgres
 RUN /etc/init.d/postgresql start && \
@@ -89,16 +99,17 @@ RUN /etc/init.d/postgresql start && \
 
 USER root
 
-# 9. Final tweaks and entrypoint
+### Final tweaks and entrypoint
 EXPOSE 80
 
 # Create a startup script to handle service starts in the right order
 RUN echo '#!/bin/bash\n\
+mkdir -p /run/tirex && chown tirex:tirex /run/tirex\n\
 service postgresql start\n\
 service apache2 start\n\
 # Start tirex master and backend\n\
-service tirex-master start\n\
-service tirex-backend-mapnik start\n\
+su -s /bin/sh tirex -c "/usr/bin/tirex-master &"\n\
+su -s /bin/sh tirex -c "/usr/libexec/tirex-backend-mapnik &"\n\
 tail -f /var/log/apache2/access.log' > /start.sh && chmod +x /start.sh
 
 CMD ["/start.sh"]
